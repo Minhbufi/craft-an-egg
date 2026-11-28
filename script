@@ -1,0 +1,991 @@
+--==================================================
+-- ORE FINDER GUI | BIOME 10   (v2)
+-- Roblox Studio - LocalScript
+-- StarterPlayer > StarterPlayerScripts
+--
+-- Thay đổi so với bản cũ:
+--  * Luôn chọn quặng GẦN NHẤT so với chỗ đang đứng (tự đổi mục tiêu khi bạn di chuyển)
+--  * Loại các tên giả khớp từ khoá "ore" (Forest, Core, Store, Shore...)
+--  * Bỏ qua vật thể thuộc nhân vật / NPC
+--  * Đi bằng Pathfinding (tránh tường, địa hình), kẹt thì bỏ qua quặng đó tạm thời
+--  * Cache danh sách quặng, không quét toàn bộ Workspace mỗi 0.5 giây nữa
+--==================================================
+
+local Players = game:GetService("Players")
+local CollectionService = game:GetService("CollectionService")
+local UserInputService = game:GetService("UserInputService")
+local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+--==================================================
+-- SETTINGS
+--==================================================
+
+local Keywords = {
+	"rock",
+	"ore",
+	"stone",
+	"boulder",
+	"crystal",
+}
+
+-- Các từ chứa "ore" nhưng KHÔNG phải quặng. Thêm tên khác nếu thấy nó bị nhận nhầm.
+local ExcludeKeywords = {
+	"forest", "fore", "core", "store", "shore", "score", "explore",
+	"ignore", "restore", "more", "bore", "pore", "sore", "tore",
+	"wore", "lore", "gore",
+}
+
+local RockTag = "Rock"
+
+-- nil = dùng đúng tốc độ hiện tại của nhân vật (kể cả buff/pet/gamepass), không ghi đè.
+-- Muốn ép tốc độ cố định khi AUTO ORE bật thì đặt một con số, ví dụ 50.
+local WalkSpeedBoost = nil
+local StopDistance = 8           -- đủ gần thì dừng lại
+local ScanInterval = 0.5         -- chọn lại quặng gần nhất mỗi 0.5s
+local RescanInterval = 2         -- quét lại danh sách quặng mỗi 2s
+local SwitchMargin = 20          -- quặng mới phải gần hơn ít nhất 20 stud mới đổi mục tiêu (tránh đổi qua đổi lại)
+local UnreachableCooldown = 12   -- giây bỏ qua quặng không tới được
+local WalkTimeout = 25           -- giây tối đa cho một chuyến đi
+
+local AutoOre = false
+local ScriptEnded = false
+local CurrentRock = nil
+
+local RockList = {}
+local LastRescan = 0
+local Blacklist = setmetatable({}, { __mode = "k" })
+
+local MoveToken = 0
+local Walking = false
+local OriginalSpeed = nil
+
+local BiomeText = "biome 10"   -- chỉ nhắm quặng nằm trong khu vực có tên này (để trống = tắt)
+local MaxRadius = 0            -- giới hạn bán kính (stud) quanh chỗ bật AUTO ORE; 0 = tắt
+local AnchorPos = nil
+
+-- Điều khiển nhân vật như đang giữ phím di chuyển (Humanoid:Move mỗi khung hình).
+-- Việc tới điểm / đổi điểm / dừng được kiểm tra MỖI KHUNG HÌNH nên chạy tốc độ cao vẫn không lướt quá.
+local DrivePoints = nil      -- danh sách điểm cần đi qua (điểm cuối là quặng)
+local DriveActions = nil     -- hành động tại mỗi điểm (Walk / Jump)
+local DriveIndex = 1
+local DriveRock = nil        -- quặng đang tới (có thể là vật thể di chuyển như pet)
+local DriveArrived = false
+
+local BiomeFilter = ""
+local BiomePrefix = nil
+local BiomeNumber = nil
+
+local Connections = {}
+
+-- ANTI-AFK: phản hồi sự kiện Roblox báo người chơi đang idle.
+-- Kết nối vào Connections để END SCRIPT tự ngắt.
+local VirtualUser = game:GetService("VirtualUser")
+
+table.insert(Connections, player.Idled:Connect(function()
+    if ScriptEnded then
+        return
+    end
+
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new(0, 0))
+    end)
+end))
+
+--==================================================
+-- CLEAN OLD GUI
+--==================================================
+
+local oldGui = playerGui:FindFirstChild("OreFinderGUI")
+
+if oldGui then
+	oldGui:Destroy()
+end
+
+--==================================================
+-- GUI
+--==================================================
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "OreFinderGUI"
+gui.ResetOnSpawn = false
+gui.Parent = playerGui
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.new(0, 240, 0, 282)
+main.Position = UDim2.new(0.05, 0, 0.35, 0)
+main.BackgroundColor3 = Color3.fromRGB(20, 22, 32)
+main.BorderSizePixel = 0
+main.Active = true
+main.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 12)
+corner.Parent = main
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(80, 130, 255)
+stroke.Thickness = 1.5
+stroke.Parent = main
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 38)
+title.BackgroundColor3 = Color3.fromRGB(35, 40, 60)
+title.Text = "ORE FINDER | BIOME 10"
+title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 13
+title.Parent = main
+
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 12)
+titleCorner.Parent = title
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -20, 0, 25)
+status.Position = UDim2.new(0, 10, 0, 43)
+status.BackgroundTransparency = 1
+status.Text = "Status: OFF"
+status.TextColor3 = Color3.fromRGB(255, 100, 100)
+status.Font = Enum.Font.Gotham
+status.TextSize = 13
+status.Parent = main
+
+local targetLabel = Instance.new("TextLabel")
+targetLabel.Size = UDim2.new(1, -20, 0, 25)
+targetLabel.Position = UDim2.new(0, 10, 0, 68)
+targetLabel.BackgroundTransparency = 1
+targetLabel.Text = "Target: None"
+targetLabel.TextColor3 = Color3.fromRGB(180, 190, 210)
+targetLabel.Font = Enum.Font.Gotham
+targetLabel.TextSize = 12
+targetLabel.TextTruncate = Enum.TextTruncate.AtEnd
+targetLabel.Parent = main
+
+local function createBox(y, placeholder, text)
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, -20, 0, 28)
+	box.Position = UDim2.new(0, 10, 0, y)
+	box.BackgroundColor3 = Color3.fromRGB(35, 40, 60)
+	box.PlaceholderText = placeholder
+	box.PlaceholderColor3 = Color3.fromRGB(130, 138, 160)
+	box.Text = text
+	box.TextColor3 = Color3.new(1, 1, 1)
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 12
+	box.ClearTextOnFocus = false
+	box.Parent = main
+
+	local boxCorner = Instance.new("UICorner")
+	boxCorner.CornerRadius = UDim.new(0, 8)
+	boxCorner.Parent = box
+
+	return box
+end
+
+local speedBox = createBox(96, "Tốc độ chạy (trống = tốc độ gốc)", "")
+local biomeBox = createBox(128, "Biome (vd: biome 10)", BiomeText)
+local radiusBox = createBox(160, "Bán kính giới hạn (0 = tắt)", "0")
+
+local toggle = Instance.new("TextButton")
+toggle.Size = UDim2.new(1, -20, 0, 35)
+toggle.Position = UDim2.new(0, 10, 0, 196)
+toggle.BackgroundColor3 = Color3.fromRGB(180, 50, 60)
+toggle.Text = "AUTO ORE: OFF"
+toggle.TextColor3 = Color3.new(1, 1, 1)
+toggle.Font = Enum.Font.GothamBold
+toggle.TextSize = 13
+toggle.Parent = main
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 8)
+toggleCorner.Parent = toggle
+
+local endButton = Instance.new("TextButton")
+endButton.Size = UDim2.new(1, -20, 0, 35)
+endButton.Position = UDim2.new(0, 10, 0, 238)
+endButton.BackgroundColor3 = Color3.fromRGB(190, 35, 45)
+endButton.Text = "END SCRIPT"
+endButton.TextColor3 = Color3.new(1, 1, 1)
+endButton.Font = Enum.Font.GothamBold
+endButton.TextSize = 13
+endButton.Parent = main
+
+local endCorner = Instance.new("UICorner")
+endCorner.CornerRadius = UDim.new(0, 8)
+endCorner.Parent = endButton
+
+--==================================================
+-- DRAG MENU
+--==================================================
+
+local dragging = false
+local dragStart
+local startPosition
+
+table.insert(Connections,
+	title.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+
+			dragging = true
+			dragStart = input.Position
+			startPosition = main.Position
+		end
+	end)
+)
+
+table.insert(Connections,
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (
+			input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch
+		) then
+
+			local delta = input.Position - dragStart
+
+			main.Position = UDim2.new(
+				startPosition.X.Scale,
+				startPosition.X.Offset + delta.X,
+				startPosition.Y.Scale,
+				startPosition.Y.Offset + delta.Y
+			)
+		end
+	end)
+)
+
+table.insert(Connections,
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+
+			dragging = false
+		end
+	end)
+)
+
+--==================================================
+-- HELPERS
+--==================================================
+
+local function getCharacter()
+	local character = player.Character
+	if not character then
+		return nil
+	end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+
+	if humanoid and root and humanoid.Health > 0 then
+		return humanoid, root
+	end
+
+	return nil
+end
+
+local function getPosition(obj)
+	if obj:IsA("BasePart") then
+		return obj.Position
+	elseif obj:IsA("Model") then
+		return obj:GetPivot().Position
+	end
+
+	return nil
+end
+
+-- Tăng tốc độ chạy khi AUTO ORE bật (lưu tốc độ gốc để trả lại khi tắt)
+local function applySpeed(humanoid)
+	if WalkSpeedBoost == nil then
+		return -- giữ nguyên tốc độ của nhân vật
+	end
+
+	if OriginalSpeed == nil and humanoid.WalkSpeed ~= WalkSpeedBoost then
+		OriginalSpeed = humanoid.WalkSpeed
+	end
+
+	if humanoid.WalkSpeed ~= WalkSpeedBoost then
+		humanoid.WalkSpeed = WalkSpeedBoost
+	end
+end
+
+local function restoreSpeed()
+	local humanoid = getCharacter()
+
+	if humanoid and OriginalSpeed then
+		humanoid.WalkSpeed = OriginalSpeed
+	end
+
+	OriginalSpeed = nil
+end
+
+--==================================================
+-- ROCK DETECTION
+--==================================================
+
+local function nameMatches(name)
+	local cleaned = string.lower(name)
+
+	-- Xoá các từ giả (Forest, Core, Store...) trước khi so khớp từ khoá
+	for _, word in ipairs(ExcludeKeywords) do
+		cleaned = (string.gsub(cleaned, word, ""))
+	end
+
+	for _, keyword in ipairs(Keywords) do
+		if string.find(cleaned, keyword, 1, true) then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function isRockLike(obj)
+	return nameMatches(obj.Name) or CollectionService:HasTag(obj, RockTag)
+end
+
+-- Vật thể thuộc nhân vật hoặc NPC (có Humanoid) thì bỏ qua
+local function belongsToCharacter(obj)
+	if obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") then
+		return true
+	end
+
+	local model = obj:FindFirstAncestorOfClass("Model")
+
+	while model do
+		if model:FindFirstChildOfClass("Humanoid") then
+			return true
+		end
+
+		local parent = model.Parent
+		if not parent then
+			break
+		end
+
+		if parent:IsA("Model") then
+			model = parent
+		else
+			model = parent:FindFirstAncestorOfClass("Model")
+		end
+	end
+
+	return false
+end
+
+-- Đọc ô Biome: "biome 10" -> prefix "biome", số 10 (không khớp nhầm "biome 1", "biome 100")
+local function parseBiome()
+	BiomeFilter = string.match(string.lower(BiomeText), "^%s*(.-)%s*$") or ""
+	BiomePrefix, BiomeNumber = nil, nil
+
+	local prefix, number = string.match(BiomeFilter, "^(.-)[%s_%-]*(%d+)$")
+
+	if number then
+		BiomePrefix = (string.gsub(prefix, "%p", "%%%0"))
+		BiomeNumber = number
+	end
+end
+
+local function nameHasBiome(name)
+	local lname = string.lower(name)
+
+	if not BiomeNumber then
+		return string.find(lname, BiomeFilter, 1, true) ~= nil
+	end
+
+	local pattern = BiomePrefix .. "[%s_%-]*" .. BiomeNumber
+	local init = 1
+
+	while true do
+		local s, e = string.find(lname, pattern, init)
+
+		if not s then
+			return false
+		end
+
+		-- Phía sau số không được là chữ số khác (tránh biome 10 khớp biome 100)
+		if not string.match(string.sub(lname, e + 1, e + 1), "%d") then
+			return true
+		end
+
+		init = s + 1
+	end
+end
+
+-- Vật thể nằm trong khu vực (Folder/Model/Part tổ tiên) có tên hoặc Attribute "Biome" khớp
+local function inBiome(obj)
+	if BiomeFilter == "" then
+		return true
+	end
+
+	local current = obj
+
+	while current and current ~= Workspace do
+		if nameHasBiome(current.Name) then
+			return true
+		end
+
+		local attribute = current:GetAttribute("Biome")
+
+		if attribute ~= nil then
+			local text = tostring(attribute)
+
+			if text == BiomeNumber or nameHasBiome(text) then
+				return true
+			end
+		end
+
+		current = current.Parent
+	end
+
+	return false
+end
+
+local function rescanRocks()
+	parseBiome()
+
+	local list = {}
+	local seen = {}
+
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if (obj:IsA("BasePart") or obj:IsA("Model"))
+			and not obj:IsA("Terrain")
+			and isRockLike(obj) then
+
+			local target = obj
+
+			-- Part nằm trong Model quặng thì lấy cả Model làm mục tiêu
+			if obj:IsA("BasePart") then
+				local model = obj:FindFirstAncestorOfClass("Model")
+
+				if model and isRockLike(model) then
+					target = model
+				end
+			end
+
+			if not seen[target]
+				and getPosition(target)
+				and not belongsToCharacter(target)
+				and inBiome(target) then
+
+				seen[target] = true
+				table.insert(list, target)
+			end
+		end
+	end
+
+	RockList = list
+	LastRescan = os.clock()
+end
+
+-- Chọn quặng gần nhất so với vị trí đang đứng
+local function pickNearest(fromPosition)
+	local now = os.clock()
+	local nearest = nil
+	local nearestDistance = nil
+
+	for i = #RockList, 1, -1 do
+		local rock = RockList[i]
+
+		if not rock.Parent or not rock:IsDescendantOf(Workspace) then
+			table.remove(RockList, i)
+		elseif (Blacklist[rock] or 0) < now then
+			local position = getPosition(rock)
+
+			-- Giới hạn bán kính quanh chỗ bật AUTO ORE (nếu có)
+			local allowed = MaxRadius <= 0
+				or not AnchorPos
+				or (position ~= nil and (position - AnchorPos).Magnitude <= MaxRadius)
+
+			if position and allowed then
+				local distance = (position - fromPosition).Magnitude
+
+				if not nearestDistance or distance < nearestDistance then
+					nearest = rock
+					nearestDistance = distance
+				end
+			end
+		end
+	end
+
+	return nearest, nearestDistance
+end
+
+--==================================================
+-- MOVEMENT
+--==================================================
+
+local function stopMoving()
+	MoveToken = MoveToken + 1
+	Walking = false
+	DrivePoints = nil
+	DriveRock = nil
+
+	local humanoid, root = getCharacter()
+
+	if humanoid and root then
+		humanoid:Move(Vector3.zero, false)
+		humanoid:MoveTo(root.Position)
+	end
+end
+
+-- Chạy sau bộ điều khiển mặc định (Input + 1) để lệnh Move của script không bị ghi đè
+pcall(function()
+	RunService:UnbindFromRenderStep("OreFinderSteer")
+end)
+
+RunService:BindToRenderStep("OreFinderSteer", Enum.RenderPriority.Input.Value + 1, function(deltaTime)
+	local points = DrivePoints
+
+	if not points or ScriptEnded or not AutoOre then
+		return
+	end
+
+	local humanoid, root = getCharacter()
+
+	if not humanoid then
+		return
+	end
+
+	local position = root.Position
+	local last = #points
+
+	-- Quặng/pet có thể di chuyển: cập nhật điểm cuối theo vị trí hiện tại của nó
+	if DriveRock and DriveRock.Parent then
+		local rockPosition = getPosition(DriveRock)
+
+		if rockPosition then
+			points[last] = rockPosition
+		end
+	end
+
+	-- Tới vòng dừng quanh quặng thì dừng ngay trong khung hình này
+	local remaining = (points[last] - position).Magnitude - StopDistance
+
+	if remaining <= 0 then
+		DriveArrived = true
+		DrivePoints = nil
+		humanoid:Move(Vector3.zero, false)
+		return
+	end
+
+	-- Quãng đường nhân vật đi được trong 1 khung hình (tốc độ càng cao càng dài)
+	local stepLength = math.max(humanoid.WalkSpeed, 1) * math.clamp(deltaTime, 1 / 120, 1 / 20)
+
+	-- Đổi sang điểm kế tiếp khi đã gần điểm hiện tại (bán kính tăng theo tốc độ)
+	while DriveIndex < last do
+		local pointOffset = points[DriveIndex] - position
+		local pointFlat = Vector3.new(pointOffset.X, 0, pointOffset.Z).Magnitude
+
+		if pointFlat > math.max(3, stepLength * 1.5) then
+			break
+		end
+
+		DriveIndex = DriveIndex + 1
+
+		if DriveActions and DriveActions[DriveIndex] == Enum.PathWaypointAction.Jump then
+			humanoid.Jump = true
+		end
+	end
+
+	local offset = points[DriveIndex] - position
+	local flat = Vector3.new(offset.X, 0, offset.Z)
+
+	if flat.Magnitude < 0.01 then
+		humanoid:Move(Vector3.zero, false)
+		return
+	end
+
+	local power = 1
+
+	-- Ở điểm cuối: giảm dần để dừng đúng vòng StopDistance, không lướt quá
+	if DriveIndex == last then
+		power = math.clamp(remaining / stepLength, 0, 1)
+	end
+
+	humanoid:Move(flat.Unit * power, false)
+end)
+
+local function walkToRock(rock, token)
+	local function cancelled()
+		return ScriptEnded or not AutoOre or token ~= MoveToken
+	end
+
+	local goal = getPosition(rock)
+	local humanoid, root = getCharacter()
+
+	if not (goal and humanoid and root) then
+		return false
+	end
+
+	local deadline = os.clock() + WalkTimeout
+
+	-- Tính đường đi; nếu thất bại thì đi thẳng tới quặng
+	local waypoints
+	local path = PathfindingService:CreatePath({
+		AgentRadius = 2,
+		AgentHeight = 5,
+		AgentCanJump = true,
+	})
+
+	local computed = pcall(function()
+		path:ComputeAsync(root.Position, goal)
+	end)
+
+	if computed and path.Status == Enum.PathStatus.Success then
+		waypoints = path:GetWaypoints()
+	else
+		waypoints = {
+			{ Position = goal, Action = Enum.PathWaypointAction.Walk },
+		}
+	end
+
+	-- Giao đường đi cho RenderStep xử lý theo từng khung hình
+	local points = {}
+	local actions = {}
+
+	for _, waypoint in ipairs(waypoints) do
+		table.insert(points, waypoint.Position)
+		table.insert(actions, waypoint.Action)
+	end
+
+	points[#points] = goal
+
+	DriveActions = actions
+	DriveIndex = 1
+	DriveRock = rock
+	DriveArrived = false
+	DrivePoints = points
+
+	-- Vòng này chỉ theo dõi: tới nơi, bị hủy, quá giờ hoặc bị kẹt
+	local lastProgressCheck = os.clock()
+	local lastPosition = root.Position
+
+	while true do
+		if cancelled() then
+			return false
+		end
+
+		if DriveArrived then
+			return true
+		end
+
+		humanoid, root = getCharacter()
+
+		if not humanoid then
+			return false
+		end
+
+		if os.clock() > deadline then
+			DrivePoints = nil
+			return false
+		end
+
+		-- Kẹt: 2 giây mà gần như không nhúc nhích thì bỏ qua quặng này
+		if os.clock() - lastProgressCheck >= 2 then
+			if (root.Position - lastPosition).Magnitude < 2 then
+				DrivePoints = nil
+				return false
+			end
+
+			lastPosition = root.Position
+			lastProgressCheck = os.clock()
+		end
+
+		task.wait(0.1)
+	end
+end
+
+local function startWalking(rock)
+	MoveToken = MoveToken + 1
+	local token = MoveToken
+	Walking = true
+
+	task.spawn(function()
+		local reached = walkToRock(rock, token)
+
+		if token ~= MoveToken then
+			return
+		end
+
+		Walking = false
+		DrivePoints = nil
+
+		-- Không tới được thì bỏ qua quặng này một lúc rồi thử quặng khác
+		if not reached and getCharacter() then
+			Blacklist[rock] = os.clock() + UnreachableCooldown
+
+			if CurrentRock == rock then
+				CurrentRock = nil
+			end
+		end
+	end)
+end
+
+--==================================================
+-- AUTO MOVE + AUTO RETARGET
+--==================================================
+
+local function moveToOre()
+	if ScriptEnded or not AutoOre then
+		return
+	end
+
+	local humanoid, root = getCharacter()
+
+	if not humanoid then
+		return
+	end
+
+	applySpeed(humanoid)
+
+	if os.clock() - LastRescan >= RescanInterval then
+		rescanRocks()
+
+		if #RockList == 0 then
+			status.Text = "Không có đá trong: " .. BiomeText
+		else
+			status.Text = "Status: ON (" .. #RockList .. " rocks)"
+		end
+	end
+
+	-- Hiện tốc độ thật của nhân vật để biết game đang cho chạy nhanh hay chậm
+	if #RockList > 0 then
+		status.Text = string.format(
+			"ON | %d rocks | Speed %d",
+			#RockList,
+			math.floor(humanoid.WalkSpeed + 0.5)
+		)
+	end
+
+	local nearest, nearestDistance = pickNearest(root.Position)
+
+	if not nearest then
+		CurrentRock = nil
+		targetLabel.Text = "Target: Not found"
+		return
+	end
+
+	-- Bỏ mục tiêu cũ nếu đã biến mất hoặc đang bị bỏ qua
+	if CurrentRock
+		and (not CurrentRock.Parent or (Blacklist[CurrentRock] or 0) > os.clock()) then
+		CurrentRock = nil
+	end
+
+	-- Đổi sang quặng gần hơn khi bạn đã di chuyển tới chỗ khác
+	local switched = false
+
+	if not CurrentRock then
+		switched = true
+	elseif nearest ~= CurrentRock then
+		local currentPosition = getPosition(CurrentRock)
+
+		if not currentPosition
+			or nearestDistance + SwitchMargin
+				< (currentPosition - root.Position).Magnitude then
+			switched = true
+		end
+	end
+
+	if switched then
+		CurrentRock = nearest
+	end
+
+	local position = getPosition(CurrentRock)
+
+	if not position then
+		CurrentRock = nil
+		return
+	end
+
+	local distance = (position - root.Position).Magnitude
+
+	targetLabel.Text = string.format(
+		"Target: %s (%d studs)",
+		CurrentRock.Name,
+		math.floor(distance)
+	)
+
+	if distance <= StopDistance then
+		if Walking then
+			stopMoving()
+		end
+	elseif switched or not Walking then
+		startWalking(CurrentRock)
+	end
+end
+
+--==================================================
+-- UPDATE MENU
+--==================================================
+
+local function updateMenu()
+	if AutoOre then
+		status.Text = "Status: ON"
+		status.TextColor3 = Color3.fromRGB(80, 255, 130)
+
+		toggle.Text = "AUTO ORE: ON"
+		toggle.BackgroundColor3 = Color3.fromRGB(40, 160, 90)
+
+		LastRescan = 0 -- quét lại ngay khi bật
+
+		-- Ghi nhớ chỗ đang đứng làm tâm cho giới hạn bán kính
+		local _, root = getCharacter()
+		AnchorPos = root and root.Position or nil
+	else
+		status.Text = "Status: OFF"
+		status.TextColor3 = Color3.fromRGB(255, 100, 100)
+
+		toggle.Text = "AUTO ORE: OFF"
+		toggle.BackgroundColor3 = Color3.fromRGB(180, 50, 60)
+
+		targetLabel.Text = "Target: None"
+		CurrentRock = nil
+		stopMoving()
+		restoreSpeed()
+	end
+end
+
+--==================================================
+-- TOGGLE AUTO ORE
+--==================================================
+
+table.insert(Connections,
+	toggle.MouseButton1Click:Connect(function()
+		if ScriptEnded then
+			return
+		end
+
+		AutoOre = not AutoOre
+		updateMenu()
+	end)
+)
+
+--==================================================
+-- MENU: TỐC ĐỘ / BIOME / BÁN KÍNH
+--==================================================
+
+local function resetTarget()
+	CurrentRock = nil
+	LastRescan = 0
+
+	if AutoOre then
+		stopMoving()
+	end
+end
+
+table.insert(Connections,
+	speedBox.FocusLost:Connect(function()
+		local n = tonumber(speedBox.Text)
+
+		if n and n > 0 then
+			WalkSpeedBoost = math.clamp(n, 1, 200)
+			speedBox.Text = tostring(WalkSpeedBoost)
+
+			if AutoOre then
+				local humanoid = getCharacter()
+
+				if humanoid then
+					applySpeed(humanoid)
+				end
+			end
+		else
+			-- Trống hoặc 0: dùng lại tốc độ gốc của nhân vật
+			WalkSpeedBoost = nil
+			speedBox.Text = ""
+			restoreSpeed()
+		end
+	end)
+)
+
+table.insert(Connections,
+	biomeBox.FocusLost:Connect(function()
+		BiomeText = biomeBox.Text
+		resetTarget()
+	end)
+)
+
+table.insert(Connections,
+	radiusBox.FocusLost:Connect(function()
+		local n = tonumber(radiusBox.Text)
+		MaxRadius = (n and n > 0) and n or 0
+		radiusBox.Text = tostring(MaxRadius)
+		resetTarget()
+	end)
+)
+
+-- Hồi sinh thì chọn lại mục tiêu từ đầu
+table.insert(Connections,
+	player.CharacterAdded:Connect(function()
+		CurrentRock = nil
+		MoveToken = MoveToken + 1
+		Walking = false
+		DrivePoints = nil
+		OriginalSpeed = nil -- nhân vật mới có Humanoid mới, không cần khôi phục
+	end)
+)
+
+--==================================================
+-- END SCRIPT
+--==================================================
+
+table.insert(Connections,
+	endButton.MouseButton1Click:Connect(function()
+		if ScriptEnded then
+			return
+		end
+
+		AutoOre = false
+		CurrentRock = nil
+		stopMoving()
+		restoreSpeed()
+		ScriptEnded = true
+
+		pcall(function()
+			RunService:UnbindFromRenderStep("OreFinderSteer")
+		end)
+
+		for _, connection in ipairs(Connections) do
+			if connection.Connected then
+				connection:Disconnect()
+			end
+		end
+
+		gui:Destroy()
+
+		print("Ore Finder stopped")
+	end)
+)
+
+--==================================================
+-- MAIN LOOP
+--==================================================
+
+task.spawn(function()
+	while not ScriptEnded and gui.Parent do
+		if AutoOre then
+			local ok, err = pcall(moveToOre)
+
+			if not ok then
+				warn("[OreFinder] " .. tostring(err))
+			end
+		else
+			-- Khi tắt AUTO ORE vẫn hiện tốc độ thật để bạn tự di chuyển và so sánh
+			local humanoid = getCharacter()
+
+			if humanoid then
+				status.Text = string.format("OFF | Speed %d", math.floor(humanoid.WalkSpeed + 0.5))
+			end
+		end
+
+		task.wait(ScanInterval)
+	end
+end)
+
+print("Ore Finder GUI loaded!")
